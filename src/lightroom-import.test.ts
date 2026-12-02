@@ -249,6 +249,118 @@ function testWarmMatteFixture() {
   console.log("");
 }
 
+function testGrayscale() {
+  console.log("Testing black-and-white presets...");
+  const attr = parseLightroomXmp(preset(`
+      crs:ConvertToGrayscale="True"
+      crs:Contrast2012="+20"
+      crs:Saturation="+30"`));
+  check("ConvertToGrayscale desaturates fully", attr?.params.saturation === -100);
+  check("the rest of the preset still maps", attr?.params.contrast === 20);
+  const element = parseLightroomXmp(preset("", "<crs:ConvertToGrayscale>True</crs:ConvertToGrayscale>"));
+  check("element form desaturates too", element?.params.saturation === -100);
+  const colour = parseLightroomXmp(preset(`crs:ConvertToGrayscale="False" crs:Saturation="+30"`));
+  check("a colour preset keeps its saturation", colour?.params.saturation === 30);
+  console.log("");
+}
+
+function testClamping() {
+  console.log("Testing clamping to Safelight's ranges...");
+  const r = parseLightroomXmp(preset(`
+      crs:WhiteBalance="Custom"
+      crs:Exposure2012="+7.25"
+      crs:Contrast2012="+150"
+      crs:Sharpness="160"
+      crs:SharpenRadius="+4.0"
+      crs:Temperature="60000"
+      crs:Tint="-200"
+      crs:HueAdjustmentRed="+150"
+      crs:ColorGradeShadowHue="400"
+      crs:ColorGradeShadowSat="120"
+      crs:PostCropVignetteAmount="-150"
+      crs:GrainAmount="120"
+      crs:GrainSize="10"`,
+    `<crs:ToneCurvePV2012><rdf:Seq><rdf:li>0, 0</rdf:li><rdf:li>300, 280</rdf:li></rdf:Seq></crs:ToneCurvePV2012>`));
+  const p = r?.params;
+  check("exposure clamps to 5", p?.exposure === 5);
+  check("contrast clamps to 100", p?.contrast === 100);
+  check("sharpening clamps to 150", p?.sharpening === 150);
+  check("sharpen radius clamps to 3", p?.sharpenRadius === 3);
+  check("temperature clamps to 50000", p?.temperature === 50000);
+  check("tint clamps to -150", p?.tint === -150);
+  check("HSL clamps to 100", p?.hsl?.hue.red === 100);
+  check("grade hue clamps to 360", p?.colorGrading?.shadows.hue === 360);
+  check("grade saturation clamps to 100", p?.colorGrading?.shadows.sat === 100);
+  check("vignette amount clamps to -100", p?.vignette?.amount === -100);
+  check("grain amount clamps to 100", p?.grain?.amount === 100);
+  check("grain size clamps to 25", p?.grain?.size === 25);
+  check("curve points clamp to 1", isDeepStrictEqual(p?.toneCurve?.rgb[1], { x: 1, y: 1 }));
+  console.log("");
+}
+
+function testWhiteBalance() {
+  console.log("Testing white balance...");
+  const asShot = parseLightroomXmp(preset(`
+      crs:WhiteBalance="As Shot"
+      crs:Temperature="5500"
+      crs:Tint="+10"
+      crs:Exposure2012="+0.5"`));
+  check("an As Shot preset carries no temperature", asShot?.params.temperature === undefined);
+  check("an As Shot preset carries no tint", asShot?.params.tint === undefined);
+  const custom = parseLightroomXmp(preset(`crs:WhiteBalance="Custom" crs:Temperature="5500" crs:Tint="+10"`));
+  check("a Custom balance keeps its temperature", custom?.params.temperature === 5500);
+  check("a Custom balance keeps its tint", custom?.params.tint === 10);
+  const notKelvin = parseLightroomXmp(preset(`crs:Temperature="+20" crs:Tint="+10" crs:Exposure2012="+0.5"`));
+  check("a temperature below 2000 K is not a Kelvin value", notKelvin?.params.temperature === undefined);
+  check("its tint goes with it", notKelvin?.params.tint === undefined);
+  const customLow = parseLightroomXmp(preset(`crs:WhiteBalance="Custom" crs:Temperature="1500" crs:Tint="+20" crs:Exposure2012="+0.2"`));
+  check("a Custom balance below 2000 K drops its temperature", customLow?.params.temperature === undefined);
+  check("and its tint, as Lightroom Preset Importer does", customLow?.params.tint === undefined);
+  check("the rest of the preset still comes in", customLow?.params.exposure === 0.2);
+  console.log("");
+}
+
+function testProcess2010Keys() {
+  console.log("Testing Process 2010 keys...");
+  const r = parseLightroomXmp(preset(`crs:Exposure="+1.00" crs:Clarity="+20" crs:Contrast="+25"`));
+  check("Exposure is read when Exposure2012 is absent", r?.params.exposure === 1);
+  check("Clarity is read when Clarity2012 is absent", r?.params.clarity === 20);
+  check("2010 Contrast means something else and is not read", r?.params.contrast === undefined);
+  const both = parseLightroomXmp(preset(`crs:Exposure="+1.00" crs:Exposure2012="+2.00"`));
+  check("Exposure2012 wins over Exposure", both?.params.exposure === 2);
+  console.log("");
+}
+
+function throwsWith(fn: () => unknown): string | null {
+  try {
+    fn();
+    return null;
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  }
+}
+
+function testMalformed() {
+  console.log("Testing damaged presets...");
+  const truncated = `<?xml version="1.0"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF>
+    <rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+      crs:Exposure2012="+1.00">
+      <crs:Name><rdf:Alt><rdf:li xml:lang="x-default">Broken</rdf:li></rdf:Alt></crs:Name>`;
+  const reason = throwsWith(() => parseLightroomXmp(truncated, "malformed"));
+  check("a truncated preset is refused", reason !== null);
+  check("with a reason saying the file is damaged", /damaged|incomplete/.test(reason ?? ""));
+  const unclosed = preset(`crs:Exposure2012="+1.00"`).replace("</rdf:Description>", "");
+  check("an unclosed Description is refused", throwsWith(() => parseLightroomXmp(unclosed)) !== null);
+  const noRdfNs = preset(`crs:Exposure2012="+1.00"`).replace(/ xmlns:rdf="[^"]*"/, "");
+  check("a missing rdf namespace is refused", throwsWith(() => parseLightroomXmp(noRdfNs)) !== null);
+  const selfClosed = `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+1.00"/></rdf:RDF></x:xmpmeta>`;
+  check("a self-closed Description is well formed", parseLightroomXmp(selfClosed)?.params.exposure === 1);
+  check("a well-formed preset is not refused", throwsWith(() => parseLightroomXmp(preset(`crs:Exposure2012="+1.00"`))) === null);
+  console.log("");
+}
+
 console.log("=== Lightroom Import Tests ===\n");
 testAttributeForm();
 testElementFormHslCurve();
@@ -257,6 +369,11 @@ testPostCropVignette();
 testGrain();
 testEmbeddedLookIgnored();
 testWarmMatteFixture();
+testGrayscale();
+testClamping();
+testWhiteBalance();
+testProcess2010Keys();
+testMalformed();
 
 console.log("=========================");
 if (failures === 0) {

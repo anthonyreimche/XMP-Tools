@@ -168,15 +168,29 @@ export interface PresetImporterContribution {
   parse(file: File): Promise<{ name: string; params: Partial<DevelopParams> } | null>;
 }
 
+export type NoticeTone = "info" | "success" | "warning" | "error";
+
+export interface NoticeOptions {
+  message: string;
+  tone?: NoticeTone;
+  progress?: number | null;
+}
+
+export interface NoticeHandle {
+  update(next: Partial<NoticeOptions>): void;
+  close(): void;
+}
+
 export interface SafelightAPI {
   version: 1;
   extensionId: string;
   registerSettings(c: SettingsContribution): void;
   registerCatalogHooks(c: CatalogHooksContribution): void;
   registerPresetImporter(c: PresetImporterContribution): void;
-  /** Feature-detected: an older host may not provide it. */
-  ui?: {
-    alertDialog?(options: { title: string; message: string }): Promise<void>;
+  ui: {
+    /** A bar in the app's bottom stack under the extension's name; warning and
+     *  error stay until dismissed. Needs Safelight 3.2.8. */
+    notify(notice: string | NoticeOptions): NoticeHandle;
   };
   settings: {
     get<T>(key: string, fallback: T): T;

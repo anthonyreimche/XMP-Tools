@@ -1,3 +1,47 @@
+//#region src/folder-listing.ts
+const LISTING_TTL_MS = 1e3;
+const listings = /* @__PURE__ */ new WeakMap();
+let lastSeq = 0;
+/** A point in time for `folderLists`: only a listing started after it is used. */
+function listingMark() {
+	return lastSeq;
+}
+async function listNames(dir) {
+	const names = /* @__PURE__ */ new Set();
+	for await (const name of dir.keys()) names.add(name.toLowerCase());
+	return names;
+}
+function currentListing(dir, listedAfter) {
+	const now = Date.now();
+	const cached = listings.get(dir);
+	if (cached && (listedAfter === void 0 ? now - cached.at <= LISTING_TTL_MS : cached.seq > listedAfter)) return cached;
+	const listing = {
+		at: now,
+		seq: ++lastSeq,
+		names: listNames(dir)
+	};
+	listings.set(dir, listing);
+	return listing;
+}
+/** Whether the folder lists `name`, or null when it can't be listed. With
+*  `listedAfter` (from `listingMark`), the listing is one started after it. */
+async function folderLists(dir, name, listedAfter) {
+	try {
+		return (await currentListing(dir, listedAfter).names).has(name.toLowerCase());
+	} catch {
+		return null;
+	}
+}
+/** Add a file just written to the folder's listing, so a write moments later
+*  reads it rather than replacing it. */
+async function recordInListing(dir, name) {
+	const listing = listings.get(dir);
+	if (!listing) return;
+	try {
+		(await listing.names).add(name.toLowerCase());
+	} catch {}
+}
+//#endregion
 //#region src/xmp.ts
 /** Generate XMP sidecar filename following Adobe/Lightroom conventions.
 *  - DSC_0012.NEF → DSC_0012.xmp
@@ -78,8 +122,7 @@ const OWNED_TAGS = [
 	"dc:subject"
 ];
 const PRIVATE_TAGS = ["safelight:DevelopParams", "safelight:EditHistory"];
-/** Stamped on packets this extension creates, so removal can tell its own
-*  sidecars from those of the other tools that share the name. */
+/** Names this extension as the toolkit of the packets it creates. */
 const XMPTK = "XMP Tools for Safelight";
 /** Remove every serialization of `tags`: element, empty element, attribute. */
 function stripProperties(text, tags) {
@@ -154,16 +197,6 @@ function pruneHierarchy(text, removed) {
 		return kept > 0 ? `${lead}${open}${pruned}${close}` : "";
 	});
 }
-/** True only for a packet this extension created that still holds nothing but
-*  its own properties. Another tool that adds to our sidecar keeps our stamp,
-*  so the stamp alone doesn't prove the file is ours to delete. */
-function isOwnPacket(text) {
-	if (!text.includes(`x:xmptk="${XMPTK}"`)) return false;
-	if ((text.match(/<rdf:Description\b/g) ?? []).length !== 1) return false;
-	const description = stripProperties(expandSelfClosedDescription(text), [...OWNED_TAGS, ...PRIVATE_TAGS]).match(/<rdf:Description\b([^>]*)>([\s\S]*?)<\/rdf:Description>/);
-	if (!description) return false;
-	return description[1].replace(/\s+(?:xmlns:[\w.-]+|rdf:about)\s*=\s*(?:"[^"]*"|'[^']*')/g, "").trim() === "" && description[2].trim() === "";
-}
 /** Serialize the owned properties that currently have a value, one element per
 *  entry. An absent entry means "unset" — the upsert removes the property. */
 function ownedElements(photo, editState, options) {
@@ -209,7 +242,7 @@ function generateXmp(photo, editState, options) {
 	lines.push("    </rdf:Description>");
 	lines.push("  </rdf:RDF>");
 	lines.push("</x:xmpmeta>");
-	return lines.join("\n");
+	return `${lines.join("\n")}\n`;
 }
 /** Produce updated XMP text carrying the photo's current metadata while
 *  preserving every property another writer put there (Advanced EXIF Tools'
@@ -224,16 +257,54 @@ function upsertXmp(existing, photo, editState, options) {
 	let text = stripProperties(expandSelfClosedDescription(lifted.text), owned);
 	text = pruneHierarchy(text, removed);
 	text = text.replace(/<rdf:Description\b([^>]*)>/, (_full, attrs) => {
-		let a = attrs;
-		if (!/xmlns:xmp=/.test(a)) a += ` xmlns:xmp="${NAMESPACES.xmp}"`;
-		if (!/xmlns:dc=/.test(a)) a += ` xmlns:dc="${NAMESPACES.dc}"`;
-		if (!/xmlns:photoshop=/.test(a)) a += ` xmlns:photoshop="${NAMESPACES.photoshop}"`;
-		if (options?.includePrivateNamespace && !/xmlns:safelight=/.test(a)) a += ` xmlns:safelight="${NAMESPACES.safelight}"`;
-		return `<rdf:Description${a}>`;
+		const prefixes = [
+			"xmp",
+			"dc",
+			"photoshop"
+		];
+		if (options?.includePrivateNamespace) prefixes.push("safelight");
+		return `<rdf:Description${declareNamespaces(attrs, prefixes.filter((p) => !new RegExp(`xmlns:${p}=`).test(attrs)).map((p) => `xmlns:${p}="${NAMESPACES[p]}"`))}>`;
 	});
-	const props = ownedElements(photo, editState, options);
-	const insertion = props.length ? `      ${props.join("\n      ")}\n    ` : "";
-	return lifted.restore(text.replace(/<\/rdf:Description>/, () => `${insertion}</rdf:Description>`));
+	return lifted.restore(appendToDescription(text, ownedElements(photo, editState, options)));
+}
+/** Add `decls` after a Description's attributes: on the same line when they
+*  sit on one, otherwise each on its own line at the last attribute's indent,
+*  as packets that list one namespace per line expect. */
+function declareNamespaces(attrs, decls) {
+	const body = attrs.trimEnd();
+	const lastLine = /\n([ \t]*)\S[^\n]*$/.exec(body);
+	const sep = lastLine ? `\n${lastLine[1]}` : " ";
+	return body + decls.map((d) => sep + d).join("") + attrs.slice(body.length);
+}
+/** The whitespace that starts the line `at` is on. */
+function indentAt(text, at) {
+	const lineStart = text.lastIndexOf("\n", at - 1) + 1;
+	return /^[ \t]*/.exec(text.slice(lineStart, at))?.[0] ?? "";
+}
+/** Append `props` to the first Description, one per line at the indent its
+*  children already use, or one step in from the Description, the step being
+*  the one it sits in from rdf:RDF. An rdf:RDF written on one line stays on
+*  one, whatever lines the declaration or a trailing newline add around it.
+*  Other tools read these sidecars, so the layout should look written, not
+*  patched. */
+function appendToDescription(text, props) {
+	const open = /<rdf:Description\b[^>]*>/.exec(text);
+	if (!open) return text;
+	const bodyStart = open.index + open[0].length;
+	const closeOffset = text.slice(bodyStart).search(/<\/rdf:Description\s*>/);
+	if (closeOffset === -1) return text;
+	const bodyEnd = bodyStart + closeOffset;
+	const rdf = text.lastIndexOf("<rdf:RDF", open.index);
+	const rdfClose = text.indexOf("</rdf:RDF", bodyEnd);
+	if (!text.slice(rdf === -1 ? open.index : rdf, rdfClose === -1 ? bodyEnd : rdfClose).includes("\n")) return text.slice(0, bodyEnd) + props.join("") + text.slice(bodyEnd);
+	const body = text.slice(bodyStart, bodyEnd);
+	const own = indentAt(text, open.index);
+	const parent = rdf === -1 ? "" : indentAt(text, rdf);
+	const step = own.length > parent.length && own.startsWith(parent) ? own.slice(parent.length) : "  ";
+	const existing = /\n([ \t]*)</.exec(body)?.[1];
+	const child = existing !== void 0 && existing.length > own.length ? existing : own + step;
+	const lines = props.map((prop) => `\n${child}${prop}`).join("");
+	return `${text.slice(0, bodyStart)}${body.trimEnd()}${lines}\n${own}${text.slice(bodyEnd)}`;
 }
 /** Escape special XML characters. */
 function escapeXml(text) {
@@ -274,8 +345,9 @@ async function readXmpSidecar(parentDir, imageFilename) {
 *  sidecar first and upserts, so properties written by other tools survive. */
 async function writeXmpSidecar(parentDir, imageFilename, photo, editState, options) {
 	const xmpName = getXmpSidecarName(imageFilename);
+	const listedAfter = options?.listedAfter ?? listingMark();
 	let existing = null;
-	try {
+	if (await folderLists(parentDir, xmpName, listedAfter) !== false) try {
 		existing = await (await (await parentDir.getFileHandle(xmpName)).getFile()).text();
 	} catch (e) {
 		if (!isMissingFile(e)) throw e;
@@ -284,14 +356,7 @@ async function writeXmpSidecar(parentDir, imageFilename, photo, editState, optio
 	const writable = await (await parentDir.getFileHandle(xmpName, { create: true })).createWritable();
 	await writable.write(xmpXml);
 	await writable.close();
-}
-/** Delete the image's sidecar only when isOwnPacket proves it holds nothing
-*  but what this extension wrote; any other sidecar is left in place. */
-async function deleteOwnXmpSidecar(parentDir, imageFilename) {
-	const xmpName = getXmpSidecarName(imageFilename);
-	try {
-		if (isOwnPacket(await (await (await parentDir.getFileHandle(xmpName)).getFile()).text())) await parentDir.removeEntry(xmpName);
-	} catch {}
+	await recordInListing(parentDir, xmpName);
 }
 /** Build the CatalogPhoto field overrides for an imported XMP (only fields
 *  actually present in the sidecar), to be merged onto the photo record. */
@@ -305,31 +370,143 @@ function xmpToPhotoOverrides(xmp) {
 }
 //#endregion
 //#region src/lightroom-import.ts
-const CRS_SCALAR_MAP = {
-	Exposure2012: "exposure",
-	Contrast2012: "contrast",
-	Highlights2012: "highlights",
-	Shadows2012: "shadows",
-	Whites2012: "whites",
-	Blacks2012: "blacks",
-	Texture: "texture",
-	Clarity2012: "clarity",
-	Dehaze: "dehaze",
-	Vibrance: "vibrance",
-	Saturation: "saturation",
-	Temperature: "temperature",
-	Tint: "tint",
-	Sharpness: "sharpening",
-	SharpenRadius: "sharpenRadius",
-	SharpenDetail: "sharpenDetail",
-	SharpenEdgeMasking: "sharpenMasking",
-	LuminanceSmoothing: "luminanceNR",
-	LuminanceNoiseReductionDetail: "luminanceNRDetail",
-	LuminanceNoiseReductionContrast: "luminanceNRContrast",
-	ColorNoiseReduction: "colorNR",
-	ColorNoiseReductionDetail: "colorNRDetail",
-	ColorNoiseReductionSmoothness: "colorNRSmoothness"
-};
+const SCALARS = [
+	{
+		crs: ["Exposure2012", "Exposure"],
+		param: "exposure",
+		min: -5,
+		max: 5
+	},
+	{
+		crs: ["Contrast2012"],
+		param: "contrast",
+		min: -100,
+		max: 100
+	},
+	{
+		crs: ["Highlights2012"],
+		param: "highlights",
+		min: -100,
+		max: 100
+	},
+	{
+		crs: ["Shadows2012"],
+		param: "shadows",
+		min: -100,
+		max: 100
+	},
+	{
+		crs: ["Whites2012"],
+		param: "whites",
+		min: -100,
+		max: 100
+	},
+	{
+		crs: ["Blacks2012"],
+		param: "blacks",
+		min: -100,
+		max: 100
+	},
+	{
+		crs: ["Texture"],
+		param: "texture",
+		min: -100,
+		max: 100
+	},
+	{
+		crs: ["Clarity2012", "Clarity"],
+		param: "clarity",
+		min: -100,
+		max: 100
+	},
+	{
+		crs: ["Dehaze"],
+		param: "dehaze",
+		min: -100,
+		max: 100
+	},
+	{
+		crs: ["Vibrance"],
+		param: "vibrance",
+		min: -100,
+		max: 100
+	},
+	{
+		crs: ["Saturation"],
+		param: "saturation",
+		min: -100,
+		max: 100
+	},
+	{
+		crs: ["Tint"],
+		param: "tint",
+		min: -150,
+		max: 150
+	},
+	{
+		crs: ["Sharpness"],
+		param: "sharpening",
+		min: 0,
+		max: 150
+	},
+	{
+		crs: ["SharpenRadius"],
+		param: "sharpenRadius",
+		min: 1,
+		max: 3
+	},
+	{
+		crs: ["SharpenDetail"],
+		param: "sharpenDetail",
+		min: 0,
+		max: 100
+	},
+	{
+		crs: ["SharpenEdgeMasking"],
+		param: "sharpenMasking",
+		min: 0,
+		max: 100
+	},
+	{
+		crs: ["LuminanceSmoothing"],
+		param: "luminanceNR",
+		min: 0,
+		max: 100
+	},
+	{
+		crs: ["LuminanceNoiseReductionDetail"],
+		param: "luminanceNRDetail",
+		min: 0,
+		max: 100
+	},
+	{
+		crs: ["LuminanceNoiseReductionContrast"],
+		param: "luminanceNRContrast",
+		min: 0,
+		max: 100
+	},
+	{
+		crs: ["ColorNoiseReduction"],
+		param: "colorNR",
+		min: 0,
+		max: 100
+	},
+	{
+		crs: ["ColorNoiseReductionDetail"],
+		param: "colorNRDetail",
+		min: 0,
+		max: 100
+	},
+	{
+		crs: ["ColorNoiseReductionSmoothness"],
+		param: "colorNRSmoothness",
+		min: 0,
+		max: 100
+	}
+];
+const KELVIN_MIN = 2e3;
+const KELVIN_MAX = 5e4;
+const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 const HSL_COLORS = [
 	{
 		crs: "Red",
@@ -377,6 +554,13 @@ function readCrsNum(xml, key) {
 	const n = parseFloat(raw.trim().replace(/^\+/, ""));
 	return Number.isFinite(n) ? n : null;
 }
+function readCrsRange(xml, key, min, max) {
+	const n = readCrsNum(xml, key);
+	return n == null ? null : clamp(n, min, max);
+}
+function readCrsBool(xml, key) {
+	return /^\s*true\s*$/i.test(readCrsRaw(xml, key) ?? "");
+}
 function zeroHSL() {
 	return {
 		red: 0,
@@ -393,21 +577,21 @@ function parseCurve(xml, key) {
 	const block = xml.match(new RegExp(`<crs:${key}>([\\s\\S]*?)</crs:${key}>`));
 	if (!block) return null;
 	const pts = [];
-	const liRegex = /<rdf:li>\s*([0-9.]+)\s*,\s*([0-9.]+)\s*<\/rdf:li>/g;
+	const liRegex = /<rdf:li>\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*<\/rdf:li>/g;
 	let m;
 	while ((m = liRegex.exec(block[1])) !== null) pts.push({
-		x: parseFloat(m[1]) / 255,
-		y: parseFloat(m[2]) / 255
+		x: clamp(parseFloat(m[1]) / 255, 0, 1),
+		y: clamp(parseFloat(m[2]) / 255, 0, 1)
 	});
 	return pts.length >= 2 ? pts : null;
 }
 function readGradeRange(xml, gradeKey, splitKey) {
-	let hue = readCrsNum(xml, `ColorGrade${gradeKey}Hue`);
-	let sat = readCrsNum(xml, `ColorGrade${gradeKey}Sat`);
-	const luma = readCrsNum(xml, `ColorGrade${gradeKey}Lum`);
+	let hue = readCrsRange(xml, `ColorGrade${gradeKey}Hue`, 0, 360);
+	let sat = readCrsRange(xml, `ColorGrade${gradeKey}Sat`, 0, 100);
+	const luma = readCrsRange(xml, `ColorGrade${gradeKey}Lum`, -100, 100);
 	if ((hue == null || sat == null) && splitKey) {
-		hue = hue ?? readCrsNum(xml, `SplitToning${splitKey}Hue`);
-		sat = sat ?? readCrsNum(xml, `SplitToning${splitKey}Saturation`);
+		hue = hue ?? readCrsRange(xml, `SplitToning${splitKey}Hue`, 0, 360);
+		sat = sat ?? readCrsRange(xml, `SplitToning${splitKey}Saturation`, 0, 100);
 	}
 	if (hue == null && sat == null && luma == null) return null;
 	return {
@@ -417,11 +601,11 @@ function readGradeRange(xml, gradeKey, splitKey) {
 	};
 }
 function readVignette(xml) {
-	const amount = readCrsNum(xml, "PostCropVignetteAmount");
-	const midpoint = readCrsNum(xml, "PostCropVignetteMidpoint");
-	const roundness = readCrsNum(xml, "PostCropVignetteRoundness");
-	const feather = readCrsNum(xml, "PostCropVignetteFeather");
-	const highlights = readCrsNum(xml, "PostCropVignetteHighlightContrast");
+	const amount = readCrsRange(xml, "PostCropVignetteAmount", -100, 100);
+	const midpoint = readCrsRange(xml, "PostCropVignetteMidpoint", 0, 100);
+	const roundness = readCrsRange(xml, "PostCropVignetteRoundness", -100, 100);
+	const feather = readCrsRange(xml, "PostCropVignetteFeather", 0, 100);
+	const highlights = readCrsRange(xml, "PostCropVignetteHighlightContrast", 0, 100);
 	if ([
 		amount,
 		midpoint,
@@ -438,9 +622,9 @@ function readVignette(xml) {
 	};
 }
 function readGrain(xml) {
-	const amount = readCrsNum(xml, "GrainAmount");
-	const size = readCrsNum(xml, "GrainSize");
-	const roughness = readCrsNum(xml, "GrainFrequency");
+	const amount = readCrsRange(xml, "GrainAmount", 0, 100);
+	const size = readCrsRange(xml, "GrainSize", 25, 100);
+	const roughness = readCrsRange(xml, "GrainFrequency", 0, 100);
 	if (amount == null && size == null && roughness == null) return null;
 	return {
 		amount: amount ?? 0,
@@ -461,24 +645,45 @@ function readPresetName(xml) {
 	const plain = readCrsRaw(xml, "Name");
 	return plain ? unescapeXml(plain.trim()) : null;
 }
+const RDF_NS_DECLARED = /\sxmlns:rdf\s*=\s*["']http:\/\/www\.w3\.org\/1999\/02\/22-rdf-syntax-ns#["']/;
+/** The regex reads below would take settings out of a truncated or broken
+*  file as readily as from a whole one, so the packet's structure is checked
+*  first: the namespaces it uses are declared and its elements are closed. */
+function isWholePacket(xml) {
+	if (!RDF_NS_DECLARED.test(xml) || !/<\/rdf:RDF\s*>/.test(xml)) return false;
+	if (!/\sxmlns:crs\s*=/.test(xml)) return false;
+	if (/<x:xmpmeta\b/.test(xml) && !/<\/x:xmpmeta\s*>/.test(xml)) return false;
+	return (xml.match(/<rdf:Description\b[^>]*>/g) ?? []).filter((tag) => !/\/\s*>$/.test(tag)).length === (xml.match(/<\/rdf:Description\s*>/g) ?? []).length;
+}
 /** Parse a Lightroom/ACR .xmp preset. Returns null if it has no recognizable
-*  crs: develop settings. */
+*  crs: develop settings, and throws, with the reason the Presets panel shows,
+*  when the file is damaged. */
 function parseLightroomXmp(source, fallbackName = "Imported preset") {
 	if (!source.includes("crs:")) return null;
+	if (!isWholePacket(source)) throw new Error("the file is damaged or incomplete");
 	const xml = withoutEmbeddedLook(source);
 	const params = {};
-	for (const [crsKey, paramKey] of Object.entries(CRS_SCALAR_MAP)) {
-		const n = readCrsNum(xml, crsKey);
-		if (n != null) params[paramKey] = n;
+	for (const { crs, param, min, max } of SCALARS) {
+		const key = crs.find((k) => readCrsRaw(xml, k) != null);
+		const n = key ? readCrsRange(xml, key, min, max) : null;
+		if (n != null) params[param] = n;
+	}
+	const temperature = readCrsNum(xml, "Temperature");
+	if (temperature != null && temperature >= KELVIN_MIN) params.temperature = Math.min(temperature, KELVIN_MAX);
+	const balance = readCrsRaw(xml, "WhiteBalance");
+	if (temperature != null && params.temperature === void 0) delete params.tint;
+	if (balance != null && balance.trim() !== "Custom") {
+		delete params.temperature;
+		delete params.tint;
 	}
 	const hue = zeroHSL();
 	const saturation = zeroHSL();
 	const luminance = zeroHSL();
 	let hslTouched = false;
 	for (const { crs, ch } of HSL_COLORS) {
-		const h = readCrsNum(xml, `HueAdjustment${crs}`);
-		const s = readCrsNum(xml, `SaturationAdjustment${crs}`);
-		const l = readCrsNum(xml, `LuminanceAdjustment${crs}`);
+		const h = readCrsRange(xml, `HueAdjustment${crs}`, -100, 100);
+		const s = readCrsRange(xml, `SaturationAdjustment${crs}`, -100, 100);
+		const l = readCrsRange(xml, `LuminanceAdjustment${crs}`, -100, 100);
 		if (h != null) {
 			hue[ch] = h;
 			hslTouched = true;
@@ -539,6 +744,7 @@ function parseLightroomXmp(source, fallbackName = "Imported preset") {
 	if (vignette) params.vignette = vignette;
 	const grain = readGrain(xml);
 	if (grain) params.grain = grain;
+	if (readCrsBool(xml, "ConvertToGrayscale")) params.saturation = -100;
 	if (Object.keys(params).length === 0) return null;
 	return {
 		name: readPresetName(xml) ?? fallbackName,
@@ -594,33 +800,6 @@ function createKeyedQueue(opts) {
 //#region src/index.ts
 const WRITE_KEY = "writeXmpSidecars";
 const WRITE_CONCURRENCY = 4;
-const LISTING_TTL_MS = 1e3;
-const listings = /* @__PURE__ */ new WeakMap();
-async function listNames(dir) {
-	const names = /* @__PURE__ */ new Set();
-	for await (const name of dir.keys()) names.add(name.toLowerCase());
-	return names;
-}
-/** Whether the folder still holds `name`. The desktop build's handles open
-*  lazily, so getFileHandle succeeds for a missing file; the listing can tell.
-*  One listing serves a whole removal batch, and a stale one errs toward
-*  reporting a deleted file as present, which keeps its sidecar. */
-async function imageOnDisk(dir, name) {
-	const now = Date.now();
-	let listing = listings.get(dir);
-	if (!listing || now - listing.at > LISTING_TTL_MS) {
-		listing = {
-			at: now,
-			names: listNames(dir)
-		};
-		listings.set(dir, listing);
-	}
-	try {
-		return (await listing.names).has(name.toLowerCase());
-	} catch {
-		return true;
-	}
-}
 function activate(api) {
 	const writeEnabled = () => api.settings.get(WRITE_KEY, false);
 	api.registerSettings({
@@ -633,42 +812,70 @@ function activate(api) {
 			default: false
 		}]
 	});
-	let failureNoticeShown = false;
+	const failing = /* @__PURE__ */ new Set();
+	let announced = /* @__PURE__ */ new Set();
+	let notice = null;
+	const showFailures = () => {
+		if (failing.size === 0) {
+			notice?.close();
+			notice = null;
+			announced = /* @__PURE__ */ new Set();
+			return;
+		}
+		const n = failing.size;
+		const message = `${n} XMP sidecar${n === 1 ? "" : "s"} couldn't be written. Ratings, labels and keywords are still saved in the catalogue. Check that the folder and its .xmp files can be written to, then change the photos again to retry.`;
+		const newlyFailing = [...failing].some((id) => !announced.has(id));
+		if (notice && !newlyFailing) notice.update({ message });
+		else {
+			notice?.close();
+			notice = api.ui.notify({
+				tone: "warning",
+				message
+			});
+		}
+		announced = new Set(failing);
+	};
 	const writes = createKeyedQueue({
 		concurrency: WRITE_CONCURRENCY,
-		async run({ photo, editState }) {
+		async run({ photo, editState, listedAfter }) {
 			if (!writeEnabled() || !photo.directoryHandle || !photo.fileHandle) return;
-			await writeXmpSidecar(photo.directoryHandle, photo.fileHandle.name, photo, editState, editState ? { includePrivateNamespace: true } : void 0);
+			try {
+				await writeXmpSidecar(photo.directoryHandle, photo.fileHandle.name, photo, editState, {
+					includePrivateNamespace: editState !== void 0,
+					listedAfter
+				});
+			} catch (error) {
+				failing.add(photo.id);
+				throw error;
+			}
+			failing.delete(photo.id);
 		},
 		merge: (waiting, next) => ({
-			photo: next.photo,
+			...next,
 			editState: next.editState ?? waiting.editState
 		}),
 		onDrain(failures) {
-			if (failures.length === 0) {
-				failureNoticeShown = false;
-				return;
-			}
 			for (const { job, error } of failures) console.error(`[xmp] failed to write sidecar for ${job.photo.filename}:`, error);
-			if (failureNoticeShown || !api.ui?.alertDialog) return;
-			failureNoticeShown = true;
-			const n = failures.length;
-			api.ui.alertDialog({
-				title: "XMP sidecars not saved",
-				message: `${n} sidecar${n === 1 ? "" : "s"} couldn't be written. Ratings, labels and keywords are still saved in the catalogue.\n\nCheck that the folder can be written to, then change the photos again to retry.`
-			});
+			showFailures();
 		}
+	});
+	api.settings.onChange((key) => {
+		if (key !== WRITE_KEY || writeEnabled()) return;
+		failing.clear();
+		showFailures();
 	});
 	const queueWrite = (photo, editState) => {
 		if (photo.copyOf) return;
 		writes.push(photo.id, {
 			photo,
-			editState
+			editState,
+			listedAfter: listingMark()
 		});
 	};
 	api.registerCatalogHooks({
 		id: "com.safelight.xmp-tools.sidecars",
 		async onPhotoImport({ dir, fileName }) {
+			if (await folderLists(dir, getXmpSidecarName(fileName)) === false) return void 0;
 			const xmp = await readXmpSidecar(dir, fileName);
 			return xmp ? xmpToPhotoOverrides(xmp) : void 0;
 		},
@@ -680,12 +887,10 @@ function activate(api) {
 			if (!writeEnabled()) return;
 			queueWrite(photo, editState);
 		},
-		async onPhotoRemove({ photo, dir, fileName }) {
+		async onPhotoRemove({ photo }) {
 			writes.cancel(photo.id);
 			await writes.settled(photo.id);
-			if (!writeEnabled() || photo.copyOf) return;
-			if (await imageOnDisk(dir, fileName)) return;
-			await deleteOwnXmpSidecar(dir, fileName);
+			if (failing.delete(photo.id)) showFailures();
 		}
 	});
 	api.registerPresetImporter({

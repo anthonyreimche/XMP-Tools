@@ -1,5 +1,5 @@
 // Bundle the extension to a single ESM file (index.js at the repo root, the
-// committed bundle the manifest's "main" points to). Uses rolldown (SafeLight's
+// committed bundle the manifest's "main" points to). Uses rolldown (Safelight's
 // bundler, a transitive dep at the repo root), so no separate install is
 // needed. rolldown transpiles TypeScript natively and drops the type-only
 // ./safelight import.

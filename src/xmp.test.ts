@@ -632,6 +632,92 @@ async function testUnreadableSidecar() {
   return passed;
 }
 
+// Sidecars are meant to be read by other tools too, so every owned element
+// sits on its own line at the Description's child indent.
+function testIndentation() {
+  console.log("Testing sidecar indentation...");
+  let passed = true;
+  const check = (name: string, cond: boolean) => {
+    if (cond) console.log(`  ✓ ${name}`);
+    else {
+      console.log(`  ✗ ${name}`);
+      passed = false;
+    }
+  };
+  const photo = {
+    id: "i1",
+    filename: "DSC_0012.NEF",
+    directoryHandle: null,
+    fileHandle: null,
+    rating: 3,
+    colorLabel: "red" as ColorLabel,
+    flag: "pick" as FlagStatus,
+    keywords: ["sea"],
+  } as unknown as CatalogPhoto;
+  const indents = (text: string) =>
+    text
+      .split("\n")
+      .filter((line) => /<(xmp:Rating|xmp:Label|photoshop:Urgency|dc:subject)>/.test(line))
+      .map((line) => line.match(/^ */)?.[0].length ?? -1);
+
+  const rewritten = upsertXmp(generateXmp(photo), { ...photo, rating: 4 } as CatalogPhoto);
+  check("a rewrite keeps every element at one indent", new Set(indents(rewritten)).size === 1);
+  check("that indent is the fresh packet's", indents(rewritten)[0] === indents(generateXmp(photo))[0]);
+  check("no blank or whitespace-only lines", !/\n[ \t]*\n/.test(rewritten));
+  check("the Description closes at its own indent", /\n    <\/rdf:Description>/.test(rewritten));
+
+  const attrForm = `<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="XMP Core 4.4.0-Exiv2">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" photoshop:City="Regina"/>
+ </rdf:RDF>
+</x:xmpmeta>`;
+  const upserted = upsertXmp(attrForm, photo);
+  const opening = upserted.split("\n").find((line) => line.includes("<rdf:Description"));
+  check("nothing is appended to the opening tag's line", opening?.trimEnd().endsWith(">") === true && !opening.includes("<xmp:"));
+  check("elements sit one level inside the Description", indents(upserted).every((n) => n === 3));
+  check("the Description closes on its own line", /\n  <\/rdf:Description>/.test(upserted));
+
+  const lightroom = `<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:xmp="http://ns.adobe.com/xap/1.0/">
+   <xmp:CreatorTool>Camera</xmp:CreatorTool>
+   <xmp:Rating>1</xmp:Rating>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>`;
+  check("elements take the existing children's indent", indents(upsertXmp(lightroom, photo)).every((n) => n === 3));
+
+  const oneLine = `<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:format>image/png</dc:format></rdf:Description></rdf:RDF></x:xmpmeta>`;
+  const withNewline = upsertXmp(`${oneLine}\n`, photo);
+  check("a one-line packet ending in a newline stays on one line", withNewline.trimEnd().split("\n").length === 1);
+  check("and keeps its trailing newline", withNewline.endsWith("</x:xmpmeta>\n"));
+  const declared = upsertXmp(`<?xml version="1.0" encoding="UTF-8"?>\n${oneLine}\n`, photo);
+  check("a one-line packet under a declaration line stays on one line", declared.trimEnd().split("\n").length === 2);
+
+  const exiv2 = `<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="XMP Core 4.4.0-Exiv2">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:exif="http://ns.adobe.com/exif/1.0/"
+    xmlns:xmp="http://ns.adobe.com/xap/1.0/">
+   <xmp:CreatorTool>Camera</xmp:CreatorTool>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+`;
+  const declLines = upsertXmp(exiv2, photo)
+    .split("\n")
+    .filter((line) => line.includes("xmlns:") && !line.includes("<"));
+  check("each added namespace goes on its own line", declLines.every((line) => line.split("xmlns:").length === 2));
+  check("at the indent of the namespaces already listed", declLines.length === 4 && declLines.every((line) => /^ {4}xmlns:/.test(line)));
+  check("the opening tag still closes after the last one", declLines.at(-1)?.endsWith('">') === true);
+
+  check("a new sidecar ends with a newline", generateXmp(photo).endsWith("</x:xmpmeta>\n"));
+
+  console.log(passed ? "  All indentation tests passed\n" : "  Some indentation tests failed\n");
+  return passed;
+}
+
 async function runTests() {
   console.log("=== XMP Sidecar Tests ===\n");
 
@@ -645,6 +731,7 @@ async function runTests() {
     testForeignPacketRoundTrip(),
     testNestedDescriptions(),
     testHierarchyPruning(),
+    testIndentation(),
     await testUnreadableSidecar(),
     await testSidecarReadModifyWrite(),
   ];

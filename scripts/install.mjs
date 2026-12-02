@@ -1,4 +1,4 @@
-// Build the extension, then copy it into SafeLight's plugins directory so the
+// Build the extension, then copy it into Safelight's plugins directory so the
 // app loads it like any installed external extension.
 //
 // Target resolution:
@@ -55,4 +55,4 @@ for (const pluginsDir of resolvePluginsDirs()) {
   fs.copyFileSync(path.join(EXT_DIR, "index.js"), path.join(target, "index.js"));
   console.log(`[xmp-tools] installed to ${target}`);
 }
-console.log("[xmp-tools] restart SafeLight (or re-enable the extension) to load it.");
+console.log("[xmp-tools] restart Safelight (or re-enable the extension) to load it.");

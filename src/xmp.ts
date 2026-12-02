@@ -1,9 +1,6 @@
 // XMP sidecar file support for interoperability with other photo tools.
 // Implements reading and writing of XMP metadata to .xmp files alongside
 // original images (DSC_0012.NEF → DSC_0012.xmp, DSC_0012.JPG → DSC_0012_jpg.xmp).
-//
-// Moved out of the app core (was src/catalog/xmp.ts) so XMP support is an
-// optional, installable extension.
 
 import type {
   CatalogPhoto,
@@ -12,6 +9,7 @@ import type {
   DevelopParams,
   EditState,
 } from "./safelight";
+import { folderLists, listingMark, recordInListing } from "./folder-listing.ts";
 
 // ── Sidecar filename generation ─────────────────────────────────────────────
 
@@ -24,7 +22,6 @@ export function getXmpSidecarName(imageFilename: string): string {
   if (dot === -1) return `${imageFilename}.xmp`;
   const base = imageFilename.slice(0, dot);
   const ext = imageFilename.slice(dot + 1).toLowerCase();
-  // For non-RAW extensions, append _ext to distinguish from RAW sidecar
   const isRaw = /^(nef|cr2|cr3|crw|dng|arw|orf|raf|rw2|pef|srw|3fr|dcr|erf|kdc|mos|raw|nrw)$/i.test(ext);
   if (isRaw) {
     return `${base}.xmp`;
@@ -117,6 +114,12 @@ interface XmpWriteOptions {
   includePrivateNamespace?: boolean;
 }
 
+interface SidecarWriteOptions extends XmpWriteOptions {
+  /** A `listingMark` from when the change was made; the folder listing that
+   *  says the sidecar is missing must be newer. Defaults to the call itself. */
+  listedAfter?: number;
+}
+
 /** Properties this extension owns and rewrites wholesale on every write. The
  *  safelight: pair is owned only when the private namespace is in play, so a
  *  plain rating/label write never strips the develop params an edit commit
@@ -132,8 +135,7 @@ const OWNED_TAGS = [
 ] as const;
 const PRIVATE_TAGS = ["safelight:DevelopParams", "safelight:EditHistory"] as const;
 
-/** Stamped on packets this extension creates, so removal can tell its own
- *  sidecars from those of the other tools that share the name. */
+/** Names this extension as the toolkit of the packets it creates. */
 const XMPTK = "XMP Tools for Safelight";
 
 /** Remove every serialization of `tags`: element, empty element, attribute. */
@@ -219,22 +221,6 @@ function pruneHierarchy(text: string, removed: ReadonlySet<string>): string {
   );
 }
 
-/** True only for a packet this extension created that still holds nothing but
- *  its own properties. Another tool that adds to our sidecar keeps our stamp,
- *  so the stamp alone doesn't prove the file is ours to delete. */
-export function isOwnPacket(text: string): boolean {
-  if (!text.includes(`x:xmptk="${XMPTK}"`)) return false;
-  if ((text.match(/<rdf:Description\b/g) ?? []).length !== 1) return false;
-  const rest = stripProperties(expandSelfClosedDescription(text), [...OWNED_TAGS, ...PRIVATE_TAGS]);
-  const description = rest.match(/<rdf:Description\b([^>]*)>([\s\S]*?)<\/rdf:Description>/);
-  if (!description) return false;
-  const foreignAttributes = description[1].replace(
-    /\s+(?:xmlns:[\w.-]+|rdf:about)\s*=\s*(?:"[^"]*"|'[^']*')/g,
-    "",
-  );
-  return foreignAttributes.trim() === "" && description[2].trim() === "";
-}
-
 /** Serialize the owned properties that currently have a value, one element per
  *  entry. An absent entry means "unset" — the upsert removes the property. */
 function ownedElements(
@@ -311,7 +297,7 @@ export function generateXmp(
   lines.push('  </rdf:RDF>');
   lines.push('</x:xmpmeta>');
 
-  return lines.join('\n');
+  return `${lines.join('\n')}\n`;
 }
 
 /** Produce updated XMP text carrying the photo's current metadata while
@@ -340,21 +326,60 @@ export function upsertXmp(
 
   // Make sure the namespaces we write are declared on the first Description.
   text = text.replace(/<rdf:Description\b([^>]*)>/, (_full, attrs: string) => {
-    let a = attrs;
-    if (!/xmlns:xmp=/.test(a)) a += ` xmlns:xmp="${NAMESPACES.xmp}"`;
-    if (!/xmlns:dc=/.test(a)) a += ` xmlns:dc="${NAMESPACES.dc}"`;
-    if (!/xmlns:photoshop=/.test(a)) a += ` xmlns:photoshop="${NAMESPACES.photoshop}"`;
-    if (options?.includePrivateNamespace && !/xmlns:safelight=/.test(a)) {
-      a += ` xmlns:safelight="${NAMESPACES.safelight}"`;
-    }
-    return `<rdf:Description${a}>`;
+    const prefixes: (keyof typeof NAMESPACES)[] = ["xmp", "dc", "photoshop"];
+    if (options?.includePrivateNamespace) prefixes.push("safelight");
+    const missing = prefixes
+      .filter((p) => !new RegExp(`xmlns:${p}=`).test(attrs))
+      .map((p) => `xmlns:${p}="${NAMESPACES[p]}"`);
+    return `<rdf:Description${declareNamespaces(attrs, missing)}>`;
   });
 
-  const props = ownedElements(photo, editState, options);
-  const insertion = props.length ? `      ${props.join("\n      ")}\n    ` : "";
-  // Function form: user text (keywords, params JSON) may contain "$&"-style
-  // sequences a replacement string would expand.
-  return lifted.restore(text.replace(/<\/rdf:Description>/, () => `${insertion}</rdf:Description>`));
+  return lifted.restore(appendToDescription(text, ownedElements(photo, editState, options)));
+}
+
+/** Add `decls` after a Description's attributes: on the same line when they
+ *  sit on one, otherwise each on its own line at the last attribute's indent,
+ *  as packets that list one namespace per line expect. */
+function declareNamespaces(attrs: string, decls: readonly string[]): string {
+  const body = attrs.trimEnd();
+  const lastLine = /\n([ \t]*)\S[^\n]*$/.exec(body);
+  const sep = lastLine ? `\n${lastLine[1]}` : " ";
+  return body + decls.map((d) => sep + d).join("") + attrs.slice(body.length);
+}
+
+/** The whitespace that starts the line `at` is on. */
+function indentAt(text: string, at: number): string {
+  const lineStart = text.lastIndexOf("\n", at - 1) + 1;
+  return /^[ \t]*/.exec(text.slice(lineStart, at))?.[0] ?? "";
+}
+
+/** Append `props` to the first Description, one per line at the indent its
+ *  children already use, or one step in from the Description, the step being
+ *  the one it sits in from rdf:RDF. An rdf:RDF written on one line stays on
+ *  one, whatever lines the declaration or a trailing newline add around it.
+ *  Other tools read these sidecars, so the layout should look written, not
+ *  patched. */
+function appendToDescription(text: string, props: readonly string[]): string {
+  const open = /<rdf:Description\b[^>]*>/.exec(text);
+  if (!open) return text;
+  const bodyStart = open.index + open[0].length;
+  const closeOffset = text.slice(bodyStart).search(/<\/rdf:Description\s*>/);
+  if (closeOffset === -1) return text;
+  const bodyEnd = bodyStart + closeOffset;
+  const rdf = text.lastIndexOf("<rdf:RDF", open.index);
+  const rdfClose = text.indexOf("</rdf:RDF", bodyEnd);
+  if (!text.slice(rdf === -1 ? open.index : rdf, rdfClose === -1 ? bodyEnd : rdfClose).includes("\n")) {
+    return text.slice(0, bodyEnd) + props.join("") + text.slice(bodyEnd);
+  }
+
+  const body = text.slice(bodyStart, bodyEnd);
+  const own = indentAt(text, open.index);
+  const parent = rdf === -1 ? "" : indentAt(text, rdf);
+  const step = own.length > parent.length && own.startsWith(parent) ? own.slice(parent.length) : "  ";
+  const existing = /\n([ \t]*)</.exec(body)?.[1];
+  const child = existing !== undefined && existing.length > own.length ? existing : own + step;
+  const lines = props.map((prop) => `\n${child}${prop}`).join("");
+  return `${text.slice(0, bodyStart)}${body.trimEnd()}${lines}\n${own}${text.slice(bodyEnd)}`;
 }
 
 /** Escape special XML characters. */
@@ -411,18 +436,21 @@ export async function writeXmpSidecar(
   imageFilename: string,
   photo: CatalogPhoto,
   editState?: EditState,
-  options?: XmpWriteOptions
+  options?: SidecarWriteOptions
 ): Promise<void> {
   const xmpName = getXmpSidecarName(imageFilename);
+  const listedAfter = options?.listedAfter ?? listingMark();
   // A sidecar that is there but can't be read (locked by another app, access
   // denied, a network share dropping out) must fail the write, or a fresh
   // packet would replace whatever another app keeps in it.
   let existing: string | null = null;
-  try {
-    const handle = await parentDir.getFileHandle(xmpName);
-    existing = await (await handle.getFile()).text();
-  } catch (e) {
-    if (!isMissingFile(e)) throw e;
+  if ((await folderLists(parentDir, xmpName, listedAfter)) !== false) {
+    try {
+      const handle = await parentDir.getFileHandle(xmpName);
+      existing = await (await handle.getFile()).text();
+    } catch (e) {
+      if (!isMissingFile(e)) throw e;
+    }
   }
   const xmpXml = upsertXmp(existing, photo, editState, options);
 
@@ -430,21 +458,7 @@ export async function writeXmpSidecar(
   const writable = await handle.createWritable();
   await writable.write(xmpXml);
   await writable.close();
-}
-
-/** Delete the image's sidecar only when isOwnPacket proves it holds nothing
- *  but what this extension wrote; any other sidecar is left in place. */
-export async function deleteOwnXmpSidecar(
-  parentDir: FileSystemDirectoryHandle,
-  imageFilename: string
-): Promise<void> {
-  const xmpName = getXmpSidecarName(imageFilename);
-  try {
-    const text = await (await (await parentDir.getFileHandle(xmpName)).getFile()).text();
-    if (isOwnPacket(text)) await parentDir.removeEntry(xmpName);
-  } catch {
-    // No sidecar, or it can't be read or removed: nothing to clean up.
-  }
+  await recordInListing(parentDir, xmpName);
 }
 
 // ── Import Helpers ───────────────────────────────────────────────────────────

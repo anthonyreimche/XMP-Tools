@@ -1,66 +1,29 @@
-// XMP Tools — optional SafeLight extension.
+// XMP Tools — optional Safelight extension.
 //
 // Owns everything XMP: reads sidecar metadata on import, writes sidecars on
-// metadata/edit changes, deletes its own when their image is deleted, and
-// teaches the Presets panel to import Lightroom (.xmp) presets. The app core no
-// longer knows about XMP — it just emits catalogue lifecycle hooks this extension
-// subscribes to.
+// metadata/edit changes, and teaches the Presets panel to import Lightroom
+// (.xmp) presets.
 
-import type { CatalogPhoto, EditState, SafelightAPI } from "./safelight";
-import {
-  readXmpSidecar,
-  writeXmpSidecar,
-  deleteOwnXmpSidecar,
-  xmpToPhotoOverrides,
-} from "./xmp.ts";
+import type { CatalogPhoto, EditState, NoticeHandle, SafelightAPI } from "./safelight";
+import { getXmpSidecarName, readXmpSidecar, writeXmpSidecar, xmpToPhotoOverrides } from "./xmp.ts";
 import { parseLightroomXmp } from "./lightroom-import.ts";
 import { createKeyedQueue } from "./sidecar-queue.ts";
+import { folderLists, listingMark } from "./folder-listing.ts";
 
 const WRITE_KEY = "writeXmpSidecars";
 const WRITE_CONCURRENCY = 4;
 
 /** A queued sidecar write; `editState` is set by an edit commit and also
- *  writes the develop params. */
+ *  writes the develop params. `listedAfter` marks when the change was made. */
 interface SidecarJob {
   photo: CatalogPhoto;
   editState?: EditState;
-}
-
-interface ListableDirectory {
-  keys(): AsyncIterable<string>;
-}
-
-const LISTING_TTL_MS = 1000;
-const listings = new WeakMap<FileSystemDirectoryHandle, { at: number; names: Promise<Set<string>> }>();
-
-async function listNames(dir: FileSystemDirectoryHandle): Promise<Set<string>> {
-  const names = new Set<string>();
-  for await (const name of (dir as unknown as ListableDirectory).keys()) names.add(name.toLowerCase());
-  return names;
-}
-
-/** Whether the folder still holds `name`. The desktop build's handles open
- *  lazily, so getFileHandle succeeds for a missing file; the listing can tell.
- *  One listing serves a whole removal batch, and a stale one errs toward
- *  reporting a deleted file as present, which keeps its sidecar. */
-async function imageOnDisk(dir: FileSystemDirectoryHandle, name: string): Promise<boolean> {
-  const now = Date.now();
-  let listing = listings.get(dir);
-  if (!listing || now - listing.at > LISTING_TTL_MS) {
-    listing = { at: now, names: listNames(dir) };
-    listings.set(dir, listing);
-  }
-  try {
-    return (await listing.names).has(name.toLowerCase());
-  } catch {
-    return true;
-  }
+  listedAfter: number;
 }
 
 export function activate(api: SafelightAPI): void {
   const writeEnabled = () => api.settings.get(WRITE_KEY, false);
 
-  // Settings dialogue (⚙ in the Extensions panel) — replaces the old core toggle.
   api.registerSettings({
     title: "XMP Tools",
     fields: [
@@ -74,44 +37,68 @@ export function activate(api: SafelightAPI): void {
     ],
   });
 
-  // Until a batch writes cleanly again, later failures only reach the console.
-  let failureNoticeShown = false;
+  // Photos whose latest sidecar write failed. The notice stands while any do
+  // and counts them. Core gives no word of a dismissal and its update does
+  // nothing on a dismissed notice, so a photo that wasn't failing when the bar
+  // last changed opens a new bar in place of the old one; the same photos
+  // failing again only update it.
+  const failing = new Set<string>();
+  let announced = new Set<string>();
+  let notice: NoticeHandle | null = null;
+  const showFailures = () => {
+    if (failing.size === 0) {
+      notice?.close();
+      notice = null;
+      announced = new Set();
+      return;
+    }
+    const n = failing.size;
+    const message = `${n} XMP sidecar${n === 1 ? "" : "s"} couldn't be written. Ratings, labels and keywords are still saved in the catalogue. Check that the folder and its .xmp files can be written to, then change the photos again to retry.`;
+    const newlyFailing = [...failing].some((id) => !announced.has(id));
+    if (notice && !newlyFailing) {
+      notice.update({ message });
+    } else {
+      notice?.close();
+      notice = api.ui.notify({ tone: "warning", message });
+    }
+    announced = new Set(failing);
+  };
+
   const writes = createKeyedQueue<SidecarJob>({
     concurrency: WRITE_CONCURRENCY,
-    async run({ photo, editState }) {
+    async run({ photo, editState, listedAfter }) {
       if (!writeEnabled() || !photo.directoryHandle || !photo.fileHandle) return;
-      await writeXmpSidecar(
-        photo.directoryHandle,
-        photo.fileHandle.name,
-        photo,
-        editState,
-        editState ? { includePrivateNamespace: true } : undefined,
-      );
-    },
-    merge: (waiting, next) => ({ photo: next.photo, editState: next.editState ?? waiting.editState }),
-    onDrain(failures) {
-      if (failures.length === 0) {
-        failureNoticeShown = false;
-        return;
+      try {
+        await writeXmpSidecar(photo.directoryHandle, photo.fileHandle.name, photo, editState, {
+          includePrivateNamespace: editState !== undefined,
+          listedAfter,
+        });
+      } catch (error) {
+        failing.add(photo.id);
+        throw error;
       }
+      failing.delete(photo.id);
+    },
+    merge: (waiting, next) => ({ ...next, editState: next.editState ?? waiting.editState }),
+    onDrain(failures) {
       for (const { job, error } of failures) {
         console.error(`[xmp] failed to write sidecar for ${job.photo.filename}:`, error);
       }
-      if (failureNoticeShown || !api.ui?.alertDialog) return;
-      failureNoticeShown = true;
-      const n = failures.length;
-      void api.ui.alertDialog({
-        title: "XMP sidecars not saved",
-        message: `${n} sidecar${n === 1 ? "" : "s"} couldn't be written. Ratings, labels and keywords are still saved in the catalogue.\n\nCheck that the folder can be written to, then change the photos again to retry.`,
-      });
+      showFailures();
     },
+  });
+
+  api.settings.onChange((key) => {
+    if (key !== WRITE_KEY || writeEnabled()) return;
+    failing.clear();
+    showFailures();
   });
 
   // A virtual copy carries its master's handles; writing it would overwrite
   // the master's sidecar with the copy's metadata.
   const queueWrite = (photo: CatalogPhoto, editState?: EditState) => {
     if (photo.copyOf) return;
-    writes.push(photo.id, { photo, editState });
+    writes.push(photo.id, { photo, editState, listedAfter: listingMark() });
   };
 
   api.registerCatalogHooks({
@@ -119,6 +106,7 @@ export function activate(api: SafelightAPI): void {
 
     // Read sidecar metadata when a photo is discovered; merged with precedence.
     async onPhotoImport({ dir, fileName }) {
+      if ((await folderLists(dir, getXmpSidecarName(fileName))) === false) return undefined;
       const xmp = await readXmpSidecar(dir, fileName);
       return xmp ? xmpToPhotoOverrides(xmp) : undefined;
     },
@@ -135,19 +123,16 @@ export function activate(api: SafelightAPI): void {
       queueWrite(photo, editState);
     },
 
-    // The hook fires for removal from the catalogue and for deletion from disk
-    // alike, so only a sidecar whose image is gone and that holds nothing but
-    // our own properties goes with it.
-    async onPhotoRemove({ photo, dir, fileName }) {
+    // The sidecar stays: Delete from disk sends the image to the bin, and a
+    // sidecar removed outright couldn't come back with it, so a restored photo
+    // would lose its rating, label and keywords. Only the queued write goes.
+    async onPhotoRemove({ photo }) {
       writes.cancel(photo.id);
       await writes.settled(photo.id);
-      if (!writeEnabled() || photo.copyOf) return;
-      if (await imageOnDisk(dir, fileName)) return;
-      await deleteOwnXmpSidecar(dir, fileName);
+      if (failing.delete(photo.id)) showFailures();
     },
   });
 
-  // Lightroom preset import for the Presets panel.
   api.registerPresetImporter({
     id: "com.safelight.xmp-tools.lightroom",
     label: "Lightroom preset (.xmp)",
