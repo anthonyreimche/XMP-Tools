@@ -206,6 +206,9 @@ function isWholePacket(xml: string): boolean {
   return opened === closed;
 }
 
+/** The reason a damaged preset fails with, keyed for translation. */
+export const DAMAGED = "the file is damaged or incomplete";
+
 /** Parse a Lightroom/ACR .xmp preset. Returns null if it has no recognizable
  *  crs: develop settings, and throws, with the reason the Presets panel shows,
  *  when the file is damaged. */
@@ -214,7 +217,7 @@ export function parseLightroomXmp(
   fallbackName = "Imported preset",
 ): { name: string; params: Partial<DevelopParams> } | null {
   if (!source.includes("crs:")) return null;
-  if (!isWholePacket(source)) throw new Error("the file is damaged or incomplete");
+  if (!isWholePacket(source)) throw new Error(DAMAGED);
 
   const xml = withoutEmbeddedLook(source);
   const params: Partial<DevelopParams> = {};

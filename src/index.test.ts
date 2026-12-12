@@ -4,6 +4,7 @@
 
 import { activate } from "./index.ts";
 import { generateXmp } from "./xmp.ts";
+import { fakeI18n } from "./fake-i18n.ts";
 import { readFileSync } from "node:fs";
 import type {
   CatalogHooksContribution,
@@ -122,6 +123,7 @@ function setup(writeOn: boolean) {
     version: 1,
     extensionId: "com.safelight.xmp-tools",
     registerSettings() {},
+    i18n: fakeI18n("en", JSON.parse(readFileSync(new URL("../locales/en.json", import.meta.url), "utf8"))).i18n,
     registerPresetImporter(c: PresetImporterContribution) {
       importer = c;
     },
@@ -456,8 +458,8 @@ function testManifest() {
   const lock = read("../package-lock.json");
   check("declares its repository as owner/repo", manifest.repository === "anthonyreimche/XMP-Tools");
   check("declares a homepage", manifest.homepage === "https://github.com/anthonyreimche/XMP-Tools");
-  // api.ui.notify, which reports write failures, arrived in Safelight 3.2.8.
-  check("requires the core that has notices", manifest.minAppVersion === "3.2.8");
+  // api.i18n, which its text is read through, arrived in Safelight 3.2.11.
+  check("requires the core that translates extensions", manifest.minAppVersion === "3.2.11");
   const readme = readFileSync(new URL("../README.md", import.meta.url), "utf8");
   check("the README names the same minimum Safelight", readme.includes(`Requires Safelight ${manifest.minAppVersion} or newer`));
   // The Library has no import that names a file, which is what brings back a

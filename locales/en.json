@@ -1,0 +1,6 @@
+{
+  "{count} XMP sidecars couldn't be written. Ratings, labels and keywords are still saved in the catalogue. Check that the folder and its .xmp files can be written to, then change the photos again to retry.": {
+    "one": "{count} XMP sidecar couldn't be written. Ratings, labels and keywords are still saved in the catalogue. Check that the folder and its .xmp files can be written to, then change the photos again to retry.",
+    "other": "{count} XMP sidecars couldn't be written. Ratings, labels and keywords are still saved in the catalogue. Check that the folder and its .xmp files can be written to, then change the photos again to retry."
+  }
+}

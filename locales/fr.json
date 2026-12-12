@@ -1,0 +1,11 @@
+{
+  "XMP Tools": "XMP Tools",
+  "Write XMP sidecars": "Écrire les fichiers annexes XMP",
+  "Save ratings, labels, keywords, and edits to .xmp files alongside your images. Enables interoperability with other photo tools.": "Enregistre les notes, étiquettes de couleur, mots-clés et retouches dans des fichiers .xmp à côté de vos images. Permet l'échange avec d'autres outils photo.",
+  "Lightroom preset (.xmp)": "Paramètre prédéfini Lightroom (.xmp)",
+  "the file is damaged or incomplete": "le fichier est endommagé ou incomplet",
+  "{count} XMP sidecars couldn't be written. Ratings, labels and keywords are still saved in the catalogue. Check that the folder and its .xmp files can be written to, then change the photos again to retry.": {
+    "one": "{count} fichier annexe XMP n'a pas pu être écrit. Les notes, étiquettes de couleur et mots-clés restent enregistrés dans le catalogue. Vérifiez que le dossier et ses fichiers .xmp sont accessibles en écriture, puis modifiez à nouveau les photos pour réessayer.",
+    "other": "{count} fichiers annexes XMP n'ont pas pu être écrits. Les notes, étiquettes de couleur et mots-clés restent enregistrés dans le catalogue. Vérifiez que le dossier et ses fichiers .xmp sont accessibles en écriture, puis modifiez à nouveau les photos pour réessayer."
+  }
+}

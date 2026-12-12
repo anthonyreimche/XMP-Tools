@@ -58,9 +58,13 @@ Crop, transform, lens corrections, and masks are **not** imported. Older
 or incomplete preset file is refused with a message rather than imported in
 part.
 
+## Languages
+
+From 1.3.0, on Safelight 3.2.11 or newer, its settings page, the sidecar warning and the preset importer follow Safelight's language: English, French, German, Simplified Chinese and Traditional Chinese. The translations are in `locales/`, keyed by the English text.
+
 ## Compatibility
 
-Requires Safelight 3.2.8 or newer. MIT licensed.
+Requires Safelight 3.2.11 or newer. MIT licensed.
 
 ---
 

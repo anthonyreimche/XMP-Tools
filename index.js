@@ -655,12 +655,14 @@ function isWholePacket(xml) {
 	if (/<x:xmpmeta\b/.test(xml) && !/<\/x:xmpmeta\s*>/.test(xml)) return false;
 	return (xml.match(/<rdf:Description\b[^>]*>/g) ?? []).filter((tag) => !/\/\s*>$/.test(tag)).length === (xml.match(/<\/rdf:Description\s*>/g) ?? []).length;
 }
+/** The reason a damaged preset fails with, keyed for translation. */
+const DAMAGED = "the file is damaged or incomplete";
 /** Parse a Lightroom/ACR .xmp preset. Returns null if it has no recognizable
 *  crs: develop settings, and throws, with the reason the Presets panel shows,
 *  when the file is damaged. */
 function parseLightroomXmp(source, fallbackName = "Imported preset") {
 	if (!source.includes("crs:")) return null;
-	if (!isWholePacket(source)) throw new Error("the file is damaged or incomplete");
+	if (!isWholePacket(source)) throw new Error(DAMAGED);
 	const xml = withoutEmbeddedLook(source);
 	const params = {};
 	for (const { crs, param, min, max } of SCALARS) {
@@ -800,6 +802,7 @@ function createKeyedQueue(opts) {
 //#region src/index.ts
 const WRITE_KEY = "writeXmpSidecars";
 const WRITE_CONCURRENCY = 4;
+const WRITE_FAILED = "{count} XMP sidecars couldn't be written. Ratings, labels and keywords are still saved in the catalogue. Check that the folder and its .xmp files can be written to, then change the photos again to retry.";
 function activate(api) {
 	const writeEnabled = () => api.settings.get(WRITE_KEY, false);
 	api.registerSettings({
@@ -822,8 +825,7 @@ function activate(api) {
 			announced = /* @__PURE__ */ new Set();
 			return;
 		}
-		const n = failing.size;
-		const message = `${n} XMP sidecar${n === 1 ? "" : "s"} couldn't be written. Ratings, labels and keywords are still saved in the catalogue. Check that the folder and its .xmp files can be written to, then change the photos again to retry.`;
+		const message = api.i18n.t(WRITE_FAILED, { count: failing.size });
 		const newlyFailing = [...failing].some((id) => !announced.has(id));
 		if (notice && !newlyFailing) notice.update({ message });
 		else {
@@ -898,7 +900,14 @@ function activate(api) {
 		label: "Lightroom preset (.xmp)",
 		extensions: [".xmp"],
 		async parse(file) {
-			return parseLightroomXmp(await file.text(), file.name.replace(/\.xmp$/i, ""));
+			const text = await file.text();
+			const fallback = file.name.replace(/\.xmp$/i, "");
+			try {
+				return parseLightroomXmp(text, fallback);
+			} catch (error) {
+				if (error instanceof Error && error.message === "the file is damaged or incomplete") throw new Error(api.i18n.t(DAMAGED));
+				throw error;
+			}
 		}
 	});
 }

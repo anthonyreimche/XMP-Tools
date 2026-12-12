@@ -1,7 +1,7 @@
 {
   "id": "com.safelight.xmp-tools",
   "name": "XMP Tools",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "description": "Keep ratings, labels, keywords, and edits in portable .xmp sidecars — and import your Lightroom presets.",
   "author": "Anthony Reimche",
   "main": "index.js",
@@ -9,5 +9,8 @@
   "license": "MIT",
   "homepage": "https://github.com/anthonyreimche/XMP-Tools",
   "repository": "anthonyreimche/XMP-Tools",
-  "minAppVersion": "3.2.8"
+  "minAppVersion": "3.2.11",
+  "languages": {
+    "available": ["en", "fr", "de", "zh-Hans", "zh-Hant"]
+  }
 }

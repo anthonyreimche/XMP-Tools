@@ -6,12 +6,14 @@
 
 import type { CatalogPhoto, EditState, NoticeHandle, SafelightAPI } from "./safelight";
 import { getXmpSidecarName, readXmpSidecar, writeXmpSidecar, xmpToPhotoOverrides } from "./xmp.ts";
-import { parseLightroomXmp } from "./lightroom-import.ts";
+import { DAMAGED, parseLightroomXmp } from "./lightroom-import.ts";
 import { createKeyedQueue } from "./sidecar-queue.ts";
 import { folderLists, listingMark } from "./folder-listing.ts";
 
 const WRITE_KEY = "writeXmpSidecars";
 const WRITE_CONCURRENCY = 4;
+const WRITE_FAILED =
+  "{count} XMP sidecars couldn't be written. Ratings, labels and keywords are still saved in the catalogue. Check that the folder and its .xmp files can be written to, then change the photos again to retry.";
 
 /** A queued sidecar write; `editState` is set by an edit commit and also
  *  writes the develop params. `listedAfter` marks when the change was made. */
@@ -52,8 +54,7 @@ export function activate(api: SafelightAPI): void {
       announced = new Set();
       return;
     }
-    const n = failing.size;
-    const message = `${n} XMP sidecar${n === 1 ? "" : "s"} couldn't be written. Ratings, labels and keywords are still saved in the catalogue. Check that the folder and its .xmp files can be written to, then change the photos again to retry.`;
+    const message = api.i18n.t(WRITE_FAILED, { count: failing.size });
     const newlyFailing = [...failing].some((id) => !announced.has(id));
     if (notice && !newlyFailing) {
       notice.update({ message });
@@ -140,7 +141,13 @@ export function activate(api: SafelightAPI): void {
     async parse(file) {
       const text = await file.text();
       const fallback = file.name.replace(/\.xmp$/i, "");
-      return parseLightroomXmp(text, fallback);
+      try {
+        return parseLightroomXmp(text, fallback);
+      } catch (error) {
+        // The Presets panel shows the reason as it is thrown.
+        if (error instanceof Error && error.message === DAMAGED) throw new Error(api.i18n.t(DAMAGED));
+        throw error;
+      }
     },
   });
 }

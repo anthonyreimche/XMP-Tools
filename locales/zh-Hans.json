@@ -1,0 +1,10 @@
+{
+  "XMP Tools": "XMP Tools",
+  "Write XMP sidecars": "写入 XMP 附属文件",
+  "Save ratings, labels, keywords, and edits to .xmp files alongside your images. Enables interoperability with other photo tools.": "将星级、色标、关键字和编辑保存到图像旁的 .xmp 文件中，以便与其他照片工具互通。",
+  "Lightroom preset (.xmp)": "Lightroom 预设 (.xmp)",
+  "the file is damaged or incomplete": "文件已损坏或不完整",
+  "{count} XMP sidecars couldn't be written. Ratings, labels and keywords are still saved in the catalogue. Check that the folder and its .xmp files can be written to, then change the photos again to retry.": {
+    "other": "{count} 个 XMP 附属文件无法写入。星级、色标和关键字仍保存在目录中。请检查该文件夹及其中的 .xmp 文件是否可写入，然后再次更改这些照片以重试。"
+  }
+}
